@@ -13,6 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "profiling.h"
+
+extern "C" {
+  extern volatile nn_profile::Mailbox __profile_mailbox;
+}
+
 #include "tensorflow/lite/micro/micro_interpreter_graph.h"
 
 #include <algorithm>
@@ -238,6 +244,7 @@ TfLiteStatus MicroInterpreterGraph::FreeSubgraphs() {
   return kTfLiteOk;
 }
 
+
 TfLiteStatus MicroInterpreterGraph::InvokeSubgraph(int subgraph_idx) {
   int previous_subgraph_idx = current_subgraph_index_;
   uint32_t previous_operator_idx = current_operator_index_;
@@ -248,33 +255,68 @@ TfLiteStatus MicroInterpreterGraph::InvokeSubgraph(int subgraph_idx) {
                 subgraph_idx, subgraphs_->size());
     return kTfLiteError;
   }
+
   TfLiteStatus invoke_status = kTfLiteOk;
   uint32_t operators_size = NumSubgraphOperators(model_, subgraph_idx);
-  for (current_operator_index_ = 0; current_operator_index_ < operators_size;
+
+  // Inference invocation begins.
+  asm volatile(
+      ".globl __tflm_invoke_begin\n"
+      "__tflm_invoke_begin:\n"
+      ::: "memory");
+
+  for (current_operator_index_ = 0;
+       current_operator_index_ < operators_size;
        ++current_operator_index_) {
-    TfLiteNode* node = &(subgraph_allocations_[subgraph_idx]
-                             .node_and_registrations[current_operator_index_]
-                             .node);
+
+    TfLiteNode* node =
+        &(subgraph_allocations_[subgraph_idx]
+              .node_and_registrations[current_operator_index_]
+              .node);
+
     const TFLMRegistration* registration =
         subgraph_allocations_[subgraph_idx]
             .node_and_registrations[current_operator_index_]
             .registration;
 
-// This ifdef is needed (even though ScopedMicroProfiler itself is a no-op with
-// -DTF_LITE_STRIP_ERROR_STRINGS) because the function OpNameFromRegistration is
-// only defined for builds with the error strings.
 #if !defined(TF_LITE_STRIP_ERROR_STRINGS)
-    ScopedMicroProfiler scoped_profiler(OpNameFromRegistration(registration),
-                                        profiler_);
+    ScopedMicroProfiler scoped_profiler(
+        OpNameFromRegistration(registration), profiler_);
 #endif
 
     TFLITE_DCHECK(registration->invoke);
+
+    // Record operator BEGIN event.
+    nn_profile::EmitEvent(
+        &__profile_mailbox,
+        nn_profile::kBegin,
+        static_cast<uint32_t>(subgraph_idx),
+        current_operator_index_,
+        static_cast<int32_t>(registration->builtin_code));
+
+    // Operator invocation begins.
+    asm volatile(
+        ".globl __tflm_operator_begin\n"
+        "__tflm_operator_begin:\n"
+        ::: "memory");
+
     invoke_status = registration->invoke(context_, node);
 
-    // All TfLiteTensor structs used in the kernel are allocated from temp
-    // memory in the allocator. This creates a chain of allocations in the
-    // temp section. The call below resets the chain of allocations to
-    // prepare for the next call.
+    // Operator invocation ends.
+    asm volatile(
+        ".globl __tflm_operator_end\n"
+        "__tflm_operator_end:\n"
+        ::: "memory");
+
+    // Record operator END event.
+    nn_profile::EmitEvent(
+        &__profile_mailbox,
+        nn_profile::kEnd,
+        static_cast<uint32_t>(subgraph_idx),
+        current_operator_index_,
+        static_cast<int32_t>(registration->builtin_code));
+
+    // Reset temporary allocations before the next operator.
     allocator_->ResetTempAllocations();
 
     if (invoke_status != kTfLiteOk) {
@@ -283,16 +325,22 @@ TfLiteStatus MicroInterpreterGraph::InvokeSubgraph(int subgraph_idx) {
                     OpNameFromRegistration(registration),
                     current_operator_index_, invoke_status);
       }
-      // make sure to restore subgraph and operator indices
       break;
     }
   }
+
+  // Inference invocation ends.
+  asm volatile(
+      ".globl __tflm_invoke_end\n"
+      "__tflm_invoke_end:\n"
+      ::: "memory");
 
   current_subgraph_index_ = previous_subgraph_idx;
   current_operator_index_ = previous_operator_idx;
 
   return invoke_status;
 }
+
 
 TfLiteStatus MicroInterpreterGraph::ResetVariableTensors() {
   for (size_t subgraph_idx = 0; subgraph_idx < subgraphs_->size();
